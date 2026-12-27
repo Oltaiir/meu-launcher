@@ -1,0 +1,282 @@
+name: Criar APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Gerar projeto
+        run: |
+          mkdir -p app/src/main/java/com/meu/launcher
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.meu.launcher'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.meu.launcher'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries>
+              <intent>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+              </intent>
+              <intent><action android:name="android.intent.action.DIAL"/></intent>
+              <intent>
+                <action android:name="android.intent.action.VIEW"/>
+                <data android:scheme="https"/>
+              </intent>
+              <intent>
+                <action android:name="android.intent.action.SENDTO"/>
+                <data android:scheme="smsto"/>
+              </intent>
+              <intent><action android:name="android.media.action.STILL_IMAGE_CAMERA"/></intent>
+            </queries>
+            <application android:label="Meu Launcher"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:launchMode="singleTask">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.HOME"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/meu/launcher/MainActivity.java <<'EOF'
+          package com.meu.launcher;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.provider.Settings;
+          import android.text.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              private final List<ResolveInfo> all = new ArrayList<>();
+              private final List<ResolveInfo> shown = new ArrayList<>();
+              private BaseAdapter adapter;
+              private EditText search;
+              private LinearLayout dock;
+              private PackageManager pm;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  pm = getPackageManager();
+                  getWindow().setStatusBarColor(0xFF1565C0);
+                  getWindow().setNavigationBarColor(0xFF06205A);
+
+                  LinearLayout root = column();
+                  root.setFitsSystemWindows(true);
+                  root.setBackground(new GradientDrawable(
+                      GradientDrawable.Orientation.TOP_BOTTOM,
+                      new int[]{0xFF1565C0, 0xFF42A5D9, 0xFF06205A}));
+
+                  LinearLayout widget = column();
+                  widget.setBackground(round(0x55000000, 24));
+                  widget.setPadding(dp(20), dp(12), dp(20), dp(12));
+                  TextClock time = clock("HH:mm", 48);
+                  widget.addView(time);
+                  widget.addView(clock("EEEE, d 'de' MMMM", 16));
+                  root.addView(widget, margins(-1, -2));
+
+                  GridView grid = new GridView(this);
+                  grid.setNumColumns(4);
+                  grid.setVerticalSpacing(dp(18));
+                  grid.setVerticalScrollBarEnabled(false);
+                  adapter = new BaseAdapter() {
+                      public int getCount() { return shown.size(); }
+                      public Object getItem(int i) { return shown.get(i); }
+                      public long getItemId(int i) { return i; }
+                      public View getView(int i, View old, ViewGroup parent) {
+                          return appView(shown.get(i), true);
+                      }
+                  };
+                  grid.setAdapter(adapter);
+                  root.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  search = new EditText(this);
+                  search.setHint("🔍 Buscar");
+                  search.setSingleLine(true);
+                  search.setGravity(Gravity.CENTER);
+                  search.setTextColor(Color.WHITE);
+                  search.setHintTextColor(Color.WHITE);
+                  search.setTextSize(15);
+                  search.setBackground(round(0x33FFFFFF, 30));
+                  search.setPadding(dp(20), dp(8), dp(20), dp(8));
+                  search.addTextChangedListener(new TextWatcher() {
+                      public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                      public void onTextChanged(CharSequence s, int a, int b, int c) {}
+                      public void afterTextChanged(Editable s) { filter(); }
+                  });
+                  LinearLayout.LayoutParams sp = margins(dp(180), -2);
+                  sp.gravity = Gravity.CENTER_HORIZONTAL;
+                  root.addView(search, sp);
+
+                  dock = new LinearLayout(this);
+                  dock.setBackground(round(0x44FFFFFF, 32));
+                  dock.setPadding(0, dp(14), 0, dp(14));
+                  root.addView(dock, margins(-1, -2));
+                  setContentView(root);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  all.clear();
+                  all.addAll(pm.queryIntentActivities(i, 0));
+                  Collections.sort(all, new ResolveInfo.DisplayNameComparator(pm));
+                  search.setText("");
+                  filter();
+                  fillDock();
+              }
+
+              @Override
+              public void onBackPressed() { search.setText(""); }
+
+              private void filter() {
+                  String q = search.getText().toString().toLowerCase();
+                  shown.clear();
+                  for (ResolveInfo r : all)
+                      if (r.loadLabel(pm).toString().toLowerCase().contains(q)) shown.add(r);
+                  adapter.notifyDataSetChanged();
+              }
+
+              private void fillDock() {
+                  dock.removeAllViews();
+                  Intent[] wanted = {
+                      new Intent(Intent.ACTION_DIAL),
+                      new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:")),
+                      new Intent(Intent.ACTION_VIEW, Uri.parse("https://google.com")),
+                      new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                  };
+                  for (Intent w : wanted) {
+                      ResolveInfo def = pm.resolveActivity(w, PackageManager.MATCH_DEFAULT_ONLY);
+                      if (def == null) continue;
+                      for (ResolveInfo r : all)
+                          if (r.activityInfo.packageName.equals(def.activityInfo.packageName)) {
+                              dock.addView(appView(r, false), new LinearLayout.LayoutParams(0, -2, 1));
+                              break;
+                          }
+                  }
+              }
+
+              private View appView(final ResolveInfo r, boolean label) {
+                  LinearLayout box = column();
+                  box.setGravity(Gravity.CENTER_HORIZONTAL);
+                  ImageView icon = new ImageView(this);
+                  icon.setImageDrawable(r.loadIcon(pm));
+                  icon.setOutlineProvider(new ViewOutlineProvider() {
+                      public void getOutline(View v, Outline o) {
+                          o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), dp(14));
+                      }
+                  });
+                  icon.setClipToOutline(true);
+                  box.addView(icon, new LinearLayout.LayoutParams(dp(60), dp(60)));
+                  if (label) {
+                      TextView t = new TextView(this);
+                      t.setText(r.loadLabel(pm));
+                      t.setTextColor(Color.WHITE);
+                      t.setTextSize(12);
+                      t.setSingleLine(true);
+                      t.setEllipsize(TextUtils.TruncateAt.END);
+                      t.setGravity(Gravity.CENTER);
+                      box.addView(t, new LinearLayout.LayoutParams(-1, -2));
+                  }
+                  box.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          Intent open = new Intent(Intent.ACTION_MAIN)
+                              .addCategory(Intent.CATEGORY_LAUNCHER)
+                              .setClassName(r.activityInfo.packageName, r.activityInfo.name)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          startActivity(open);
+                      }
+                  });
+                  box.setOnLongClickListener(new View.OnLongClickListener() {
+                      public boolean onLongClick(View v) {
+                          startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                              Uri.parse("package:" + r.activityInfo.packageName)));
+                          return true;
+                      }
+                  });
+                  return box;
+              }
+
+              private LinearLayout column() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              private TextClock clock(String format, int size) {
+                  TextClock c = new TextClock(this);
+                  c.setFormat12Hour(format);
+                  c.setFormat24Hour(format);
+                  c.setTextSize(size);
+                  c.setTextColor(Color.WHITE);
+                  return c;
+              }
+
+              private GradientDrawable round(int color, int radius) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(dp(radius));
+                  return d;
+              }
+
+              private LinearLayout.LayoutParams margins(int w, int h) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, h);
+                  p.setMargins(dp(14), dp(10), dp(14), dp(10));
+                  return p;
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Compilar
+        run: gradle assembleDebug
+      - name: Publicar APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk MeuLauncher.apk
+          gh release create "v${{ github.run_number }}" MeuLauncher.apk --title "Meu Launcher ${{ github.run_number }}" --notes "APK pronto"
